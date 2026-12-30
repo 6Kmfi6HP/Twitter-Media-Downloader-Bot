@@ -2,12 +2,14 @@ import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vite
 
 vi.mock('@/lib/queue', () => ({
   enqueueUpdateJobs: vi.fn(),
+  startWorker: vi.fn(),
 }));
 
-import { enqueueUpdateJobs } from '@/lib/queue';
-import { POST } from '@/app/api/webhook/route';
+import { enqueueUpdateJobs, startWorker } from '@/lib/queue';
+import { POST, GET } from '@/app/api/webhook/route';
 
 const mockedEnqueue = enqueueUpdateJobs as unknown as Mock;
+const mockedStartWorker = startWorker as unknown as Mock;
 
 function req(body: unknown, secretHeader?: string): Request {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -16,6 +18,15 @@ function req(body: unknown, secretHeader?: string): Request {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+  });
+}
+
+/** 原始（非 JSON）请求体，模拟坏 payload。 */
+function badReq(): Request {
+  return new Request('http://localhost/api/webhook', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{not json',
   });
 }
 
@@ -64,10 +75,31 @@ describe('app/api/webhook 队列接入', () => {
     expect(mockedEnqueue).toHaveBeenCalledWith(VALID_UPDATE);
   });
 
-  it('入队抛错 → 200 ok:false(防 Telegram 无限重投)', async () => {
+  it('入队抛错 → 500,让 Telegram 重投(upd 键已由队列层释放)', async () => {
     mockedEnqueue.mockRejectedValue(new Error('boom'));
     const res = await POST(req(VALID_UPDATE));
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ ok: false });
+  });
+
+  it('坏 JSON payload → 200 ok:false(重试也不会变好,不触发无限重投)', async () => {
+    const res = await POST(badReq());
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: false });
+    expect(mockedEnqueue).not.toHaveBeenCalled();
+  });
+
+  it('worker 在 secret 校验之前幂等启动:401 请求也能恢复遗留任务', async () => {
+    process.env.TELEGRAM_WEBHOOK_SECRET = 's3cret';
+    const res = await POST(req(VALID_UPDATE));
+    expect(res.status).toBe(401);
+    expect(mockedStartWorker).toHaveBeenCalled();
+  });
+
+  it('GET 探活也启动 worker 并返回运行状态', async () => {
+    const res = await GET();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'Telegram webhook endpoint is running' });
+    expect(mockedStartWorker).toHaveBeenCalled();
   });
 });

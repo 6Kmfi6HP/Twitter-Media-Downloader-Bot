@@ -1,4 +1,4 @@
-import { claim, complete, fail, get } from './store';
+import { claim, complete, fail, get, leaseMs as dedupLeaseMs, renewLease } from './store';
 import { normalizeTweetKey, redactErrorText } from '../utils';
 
 export type DedupOutcome = 'executed' | 'reused-done' | 'in-progress' | 'recently-failed';
@@ -69,7 +69,10 @@ export async function withTweetDedup<T>(
   opts: WithTweetDedupOptions,
   run: () => Promise<T>
 ): Promise<DedupResult<T>> {
-  const key = normalizeTweetKey(url);
+  // 去重键按会话隔离:同一推文被不同 chat 请求时必须各自下载并发送,
+  // 否则后来的用户只拿到 dedup 结果、永远收不到媒体。chatId 缺失时
+  // (如字符串 chat)退化为全局键。
+  const key = `${opts.chatId ?? 'anon'}:${normalizeTweetKey(url)}`;
   const claimed = claim(key, 'tweet', opts.chatId);
 
   if (claimed.role === 'duplicate') {
@@ -114,7 +117,26 @@ export async function withTweetDedup<T>(
   //   - run 抛异常：fail 落库 + 兑现 inflight 后，重新抛出该异常，让外层既有 try/catch 恢复原行为。
   // 所有权令牌（= 本次写入的 updated_at）：complete/fail 只对持有该令牌的行生效，
   // 防止旧 owner 在被 CAS 接管后迟到写入，误伤新 owner 的 processing 行。
-  const token = claimed.token;
+  let token: number = claimed.token;
+  // 续租:下载+上传可能超过 dedup processing 租约(默认 10 分钟)。不续租
+  // 会让同一推文的长任务中途失去 owner 身份,被延后等待的同 chat 任务接管
+  // 而重复下载。续租成功会换发新令牌,后续 complete/fail 必须用最新的。
+  let lostOwnership = false;
+  const renewTimer = setInterval(() => {
+    try {
+      const next = renewLease(key, token);
+      if (next === null) {
+        lostOwnership = true;
+        return;
+      }
+      token = next;
+    } catch {
+      // 续租失败不影响主流程:最坏退化为此前的「租约到期后可能被接管」。
+    }
+  // 间隔取租约的 1/3,下限 5ms 而非 100ms:下限高于租约本身时(例如把
+  // DEDUP_PROCESSING_LEASE_MS 配成很短的值)续租永远赶不上过期,fencing 失效。
+  }, Math.max(5, Math.floor(dedupLeaseMs() / 3)));
+  renewTimer.unref?.();
 
   let resolveInflight!: (value: { ok: boolean; error?: string }) => void;
   const inflightPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
@@ -128,6 +150,11 @@ export async function withTweetDedup<T>(
     const ok = resultOk(result);
     const rawError = resultError(result);
     const safeError = rawError ? redactErrorText(rawError) : undefined;
+    if (lostOwnership) {
+      // 已被接管:不再写终态,避免覆盖新 owner 的 processing 行。
+      resolveInflight({ ok, error: ok ? undefined : safeError ?? 'unknown error' });
+      return { outcome: 'executed', result };
+    }
     if (ok) {
       complete(key, token);
     } else {
@@ -138,10 +165,11 @@ export async function withTweetDedup<T>(
     return { outcome: 'executed', result };
   } catch (err) {
     const message = redactErrorText(errorText(err));
-    fail(key, message, token);
+    if (!lostOwnership) fail(key, message, token);
     resolveInflight({ ok: false, error: message });
     throw err;
   } finally {
+    clearInterval(renewTimer);
     if (inflight.get(key) === inflightPromise) {
       inflight.delete(key);
     }

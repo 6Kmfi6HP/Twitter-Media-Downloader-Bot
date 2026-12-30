@@ -6,6 +6,7 @@ import type { Message } from '@grammyjs/types';
 import { bot } from './bot';
 import { escapeHtml, truncateForCaption } from './caption';
 import { getTelegramApiRoot } from './limits';
+import { timeoutSignal } from '../utils';
 
 interface TelegramApiResponse<T> {
   ok: boolean;
@@ -70,6 +71,7 @@ async function postTelegramJson<T>(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    signal: timeoutSignal('TELEGRAM_API_TIMEOUT_MS', 10 * 60_000),
   });
   return parseTelegramResponse<T>(method, response);
 }
@@ -81,6 +83,7 @@ async function postTelegramForm<T>(
   const response = await fetch(telegramApiUrl(method), {
     method: 'POST',
     body: formData,
+    signal: timeoutSignal('TELEGRAM_API_TIMEOUT_MS', 10 * 60_000),
   });
   return parseTelegramResponse<T>(method, response);
 }

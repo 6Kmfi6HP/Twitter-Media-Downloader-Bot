@@ -21,12 +21,13 @@ vi.mock('../../twitter', () => ({
 }));
 
 import { processDirectDownload } from '../handler';
-import { sendMessage } from '../messages';
+import { sendMessage, sendPhoto } from '../messages';
 import { downloadTwitterMedia } from '../../twitter';
 import { setDbPathForTests, resetDbForTests } from '../../dedup/store';
 import { resetInflightForTests } from '../../dedup/guard';
 
 const mockedSendMessage = sendMessage as unknown as Mock;
+const mockedSendPhoto = sendPhoto as unknown as Mock;
 const mockedDownload = downloadTwitterMedia as unknown as Mock;
 
 let tmpDir: string;
@@ -116,5 +117,49 @@ describe('processDirectDownload 等待超时（真实定时器）', () => {
       if (oldWait === undefined) delete process.env.DEDUP_WAIT_MS;
       else process.env.DEDUP_WAIT_MS = oldWait;
     }
+  });
+});
+
+describe('跨会话去重语义', () => {
+  it('不同 chat 请求同一推文 → 各自下载并发送,不被其它会话的去重吞掉', async () => {
+    const url = 'https://x.com/user/status/8888';
+
+    const first = await processDirectDownload(111, url);
+    const second = await processDirectDownload(222, url);
+
+    expect(first.success).toBe(true);
+    expect(first.dedup).toBeUndefined();
+    expect(second.success).toBe(true);
+    expect(second.dedup).toBeUndefined();
+    expect(mockedDownload).toHaveBeenCalledTimes(2);
+    expect(mockedSendPhoto).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('失败冷却对队列的信号(dedup=failed)', () => {
+  it('首次失败不带 dedup;冷却内同 chat 同 URL → dedup:failed;冷却外/不同 chat 正常执行', async () => {
+    mockedDownload.mockRejectedValue(new Error('boom'));
+    const url = 'https://x.com/user/status/4242';
+
+    // owner 真实失败:不带 dedup,worker 会按真实失败计数。
+    const first = await processDirectDownload(123, url);
+    expect(first.success).toBe(false);
+    expect(first.dedup).toBeUndefined();
+
+    // 冷却内再次请求:纯拒绝信号,worker 据此延后而非计为失败。
+    const second = await processDirectDownload(123, url);
+    expect(second).toEqual({ success: false, dedup: 'failed', error: 'boom' });
+
+    // 冷却外(拨快 3 分钟 > 默认 2 分钟冷却)→ 重新真实执行。
+    vi.setSystemTime(Date.now() + 3 * 60_000);
+    mockedDownload.mockResolvedValue(photoTweet());
+    const third = await processDirectDownload(123, url);
+    expect(third.success).toBe(true);
+    expect(third.dedup).toBeUndefined();
+
+    // 不同 chat 有各自独立的失败冷却,不受影响。
+    const other = await processDirectDownload(999, url);
+    expect(other.success).toBe(true);
+    expect(other.dedup).toBeUndefined();
   });
 });

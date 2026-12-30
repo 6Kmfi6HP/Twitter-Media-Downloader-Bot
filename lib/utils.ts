@@ -6,6 +6,14 @@ export function envInt(name: string, defaultValue: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : defaultValue;
 }
 
+/**
+ * 带超时的 AbortSignal:所有出站 fetch 都必须带上,否则一条挂死请求
+ * 会永久占住队列执行槽位。env 名与默认值留在调用点,便于区分场景。
+ */
+export function timeoutSignal(envName: string, defaultMs: number): AbortSignal {
+  return AbortSignal.timeout(envInt(envName, defaultMs));
+}
+
 export function extractUrls(text: string): string[] {
   const urlRegex = /(https?:\/\/[^\s]+)/g;
   return text.match(urlRegex) || [];

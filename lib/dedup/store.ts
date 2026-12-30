@@ -22,13 +22,17 @@ export type ClaimResult =
   | { role: 'owner'; token: number }
   | { role: 'duplicate'; state: DedupStatus; error?: string };
 
-function leaseMs(): number {
+export function leaseMs(): number {
   return envInt('DEDUP_PROCESSING_LEASE_MS', 10 * 60_000);
 }
 function doneTtlMs(): number {
-  return envInt('DEDUP_DONE_TTL_MS', 15 * 60_000);
+  return envInt('DEDUP_DONE_TTL_MS', 24 * 3600_000);
 }
-function failedCooldownMs(): number {
+/**
+ * 失败冷却时长(毫秒)。导出供队列层复用,保证「冷却期内的重试该等多久」
+ * 与 claim 的判定来自同一来源,避免队列再复制一份 envInt 与默认值而漂移。
+ */
+export function failedCooldownMs(): number {
   return envInt('DEDUP_FAILED_COOLDOWN_MS', 2 * 60_000);
 }
 function updateTtlMs(): number {
@@ -207,10 +211,48 @@ export function fail(key: string, err: string, token: number): void {
     .run(err, now, now + 10 * 60_000, key, token);
 }
 
+/**
+ * 释放一次认领:删除「本次 token 认领、且仍处于 processing」的行。
+ * 用于 claim 之后、真正产生副作用之前失败的场景(当前是 upd 键入队链路):
+ * upd 键的 duplicate 判定不看状态,不释放就会在 TTL(默认 24h)内把该 update
+ * 永久当作重复丢弃。必须带 token 并限定 status='processing':
+ * 既防止误删已被他人 CAS 接管的新行,也避免把 complete/fail 后的键复活。
+ * 返回是否真的删掉了一行(调用方无需依赖,但测试与诊断需要)。
+ */
+export function release(key: string, token: number): boolean {
+  const res = getDb()
+    .prepare(`DELETE FROM dedup_keys WHERE key=? AND status='processing' AND updated_at=?`)
+    .run(key, token);
+  return res.changes === 1;
+}
+
 export function get(key: string): DedupRow | undefined {
   const row = getDb().prepare(`SELECT * FROM dedup_keys WHERE key = ?`).get(key);
   if (!row) return undefined;
   return rowToDedupRow(row as unknown as Record<string, unknown>);
+}
+
+/**
+ * 为正在执行的认领续租,同时推进 expire_after 防止被 sweeper 删除。
+ * 返回新的所有权令牌(= 新的 updated_at);返回 null 表示令牌已失效
+ * (被 CAS 接管或已终态),调用方应停止写入。
+ *
+ * 为什么需要:队列侧的 job 租约由 worker 心跳续租,但 dedup 租约(默认
+ * 10 分钟)若不同步续期,同一推文的长下载会中途失去 owner 身份,被
+ * 延后等待的同 chat 任务接管,导致重复下载/重复发送。
+ */
+export function renewLease(key: string, token: number, now: number = Date.now()): number | null {
+  // 令牌必须严格递增:同一毫秒内两次续租若写入相同 updated_at,
+  // 后续 CAS 就无法区分新旧 owner。
+  const nextToken = Math.max(now, token + 1);
+  const res = getDb()
+    .prepare(
+      `UPDATE dedup_keys
+         SET lease_until=?, updated_at=?, expire_after=?
+       WHERE key=? AND status='processing' AND updated_at=?`
+    )
+    .run(nextToken + leaseMs(), nextToken, nextToken + leaseMs() + doneTtlMs(), key, token);
+  return res.changes === 1 ? nextToken : null;
 }
 
 /** 手动触发一次清理：删除已过期的行。供测试与定时器共用。 */

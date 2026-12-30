@@ -14,7 +14,7 @@ import {
 } from './formatter';
 import { formatBytes, getMaxUploadBytes } from './limits';
 import { isMtprotoConfigured, sendMediaGroupViaMtproto } from './mtproto';
-import { redactErrorText } from '../utils';
+import { redactErrorText, timeoutSignal } from '../utils';
 
 export interface DownloadResult {
   success: boolean;
@@ -70,7 +70,10 @@ function summarizeError(error: unknown): Record<string, unknown> {
 
 async function getContentLength(url: string): Promise<number | undefined> {
   try {
-    const response = await fetch(url, { method: 'HEAD' });
+    const response = await fetch(url, {
+      method: 'HEAD',
+      signal: timeoutSignal('MEDIA_HEAD_TIMEOUT_MS', 20_000),
+    });
     const header = response.headers.get('content-length');
     if (!header) return undefined;
     const parsed = Number(header);
@@ -155,7 +158,9 @@ async function dispatchTweet(
     for (const entry of sized) {
       try {
         if (entry.item.type === 'video') {
-          const res = await fetch(entry.url!);
+          const res = await fetch(entry.url!, {
+            signal: timeoutSignal('MEDIA_DOWNLOAD_TIMEOUT_MS', 10 * 60_000),
+          });
           if (!res.ok) continue;
           mediaForMtproto.push({
             type: 'video',
@@ -203,7 +208,9 @@ async function dispatchTweet(
         continue;
       }
 
-      const res = await fetch(entry.url!);
+      const res = await fetch(entry.url!, {
+        signal: timeoutSignal('MEDIA_DOWNLOAD_TIMEOUT_MS', 10 * 60_000),
+      });
       if (!res.ok) {
         throw new Error(`Failed to download video: ${res.statusText}`);
       }

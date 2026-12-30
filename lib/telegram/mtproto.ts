@@ -1,6 +1,7 @@
 import type { TelegramClient } from '@mtcute/node';
 import type { Message } from '@mtcute/core';
 import type { PhotoMediaItem, VideoMediaItem } from './messages';
+import { timeoutSignal } from '../utils';
 
 export type MtprotoMediaItem = PhotoMediaItem | VideoMediaItem;
 
@@ -96,7 +97,9 @@ export function getMtprotoClient(): Promise<TelegramClient> {
 }
 
 async function downloadToBuffer(url: string): Promise<Buffer> {
-  const res = await fetch(url);
+  const res = await fetch(url, {
+    signal: timeoutSignal('MEDIA_DOWNLOAD_TIMEOUT_MS', 10 * 60_000),
+  });
   if (!res.ok) {
     throw new Error(`failed to download ${url}: ${res.status} ${res.statusText}`);
   }

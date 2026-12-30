@@ -24,8 +24,11 @@ Content-Type: application/json
 { "chatId": 123456789, "url": "https://x.com/user/status/1234567890" }
 ```
 
-- `chatId`(必填):目标 Telegram 会话 ID,媒体发送到这里
-- `url`(必填):推文链接,必须包含 `twitter.com` 或 `x.com`
+- `chatId`(必填):目标 Telegram 会话 ID,媒体发送到这里。十进制整数(可负,群/超群 ID 为负),不接受 0
+- `url`(必填):推文 status 链接。接受 `x.com` / `twitter.com`(含 `www.` / `mobile.` / `m.` 前缀)
+  及 `fxtwitter.com` / `vxtwitter.com` / `fixupx.com` / `fixvx.com` 镜像站;
+  无 scheme 时按 `https://` 补齐;入队前会归一化(scheme + host + pathname + query,
+  丢弃 userinfo / 端口 / hash),非 status 路径(`x.com/jack`、`x.com/search?q=`)一律拒绝
 
 响应矩阵(与 `lib/__tests__/download-route.test.ts` 一致):
 
@@ -35,12 +38,15 @@ Content-Type: application/json
 | 200 | 去重命中:近期已完成 | `{ ok: true, dedup: "done", message: "already processed recently" }` |
 | 202 | 去重命中:同推文正在处理 | `{ ok: true, dedup: "processing" }` |
 | 202 | 等待超时(默认 8 分钟)仍在跑,任务继续后台执行 | `{ ok: true, dedup: "processing", queued: true }` |
-| 400 | 缺 `chatId`/`url`,或 URL 非 twitter/x 域 | `{ ok: false, error: "..." }` |
+| 400 | body 为空或非 JSON | `{ ok: false, error: "Invalid JSON body" }` |
+| 400 | 缺 `chatId` 或 `url` | `{ ok: false, error: "Missing required parameters" }` |
+| 400 | `chatId` 非十进制整数 / 为 0 / 越界 | `{ ok: false, error: "Invalid chatId" }` |
+| 400 | URL 非白名单域名、非 http(s) 或非 status 路径 | `{ ok: false, error: "Invalid Twitter URL" }` |
 | 400 | 下载失败(非去重原因) | `{ ok: false, error: "..." }` |
-| 409 | 去重命中:近期失败冷却中 | `{ ok: false, dedup: "failed", error: "..." }` |
+| 409 | 去重命中:近期失败冷却中,且冷却结束晚于本次等待上限 | `{ ok: false, dedup: "failed", error: "..." }` |
 | 500 | 内部错误 | `{ ok: false, error: "Internal server error" }` |
 
-超时与去重参数见 `.env.example`(`QUEUE_WAIT_TIMEOUT_MS`、`DEDUP_*`)。
+超时与去重参数见 `.env.example`(`QUEUE_WAIT_TIMEOUT_MS`、`QUEUE_SETTLE_MS`、`DEDUP_*`)。
 
 ## 环境变量
 

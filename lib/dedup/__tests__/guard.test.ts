@@ -78,7 +78,7 @@ describe('withTweetDedup 并发', () => {
     // 拨快时钟（updated_at 置为过去）→ 冷却过期 → 重新 executed
     raw()
       .prepare(`UPDATE dedup_keys SET updated_at=? WHERE key=?`)
-      .run(Date.now() - 3 * 60_000, 'tweet:456');
+      .run(Date.now() - 3 * 60_000, 'anon:tweet:456');
     run.mockImplementation(async () => ({ success: true }));
     const d = await withTweetDedup(url, { waitMs: 0 }, run);
     expect(d.outcome).toBe('executed');
@@ -117,11 +117,11 @@ describe('withTweetDedup 并发', () => {
 
   it('waitMs:0 → 立即 in-progress 不等待', async () => {
     const url = 'https://x.com/user/status/101112';
-    // 先制造一个 processing 行
-    expect(claim('tweet:101112', 'tweet', 1).role).toBe('owner');
+    // 先制造一个 processing 行(去重键按 chat 隔离:chatId 1)
+    expect(claim('1:tweet:101112', 'tweet', 1).role).toBe('owner');
 
     const run = vi.fn(async () => ({ ok: true }));
-    const res = await withTweetDedup(url, { waitMs: 0 }, run);
+    const res = await withTweetDedup(url, { waitMs: 0, chatId: 1 }, run);
     expect(res.outcome).toBe('in-progress');
     expect(run).not.toHaveBeenCalled();
   });

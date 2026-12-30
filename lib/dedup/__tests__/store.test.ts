@@ -7,6 +7,7 @@ import {
   claim,
   complete,
   fail,
+  release,
   get,
   sweep,
   setDbPathForTests,
@@ -80,6 +81,37 @@ describe('fail 后冷却窗口', () => {
       .prepare(`UPDATE dedup_keys SET updated_at=? WHERE key=?`)
       .run(Date.now() - 3 * 60_000, 'tweet:4');
     expect(claim('tweet:4', 'tweet', 1).role).toBe('owner');
+  });
+});
+
+describe('release 回滚认领', () => {
+  it('owner claim 后 release → 行被删除,随后可重新拿到 owner', () => {
+    const token = ownerToken('upd:1', 'upd');
+    expect(release('upd:1', token)).toBe(true);
+    expect(get('upd:1')).toBeUndefined();
+    // upd 键的 duplicate 判定不看状态,不 release 就会永远 duplicate。
+    expect(claim('upd:1', 'upd', 1).role).toBe('owner');
+  });
+
+  it('旧 token 无法删除已被接管的行', () => {
+    const token = ownerToken('upd:2', 'upd');
+    const stale = token - 1;
+    // 模拟 updated_at 已被推进(他人接管后的效果)。
+    raw().prepare(`UPDATE dedup_keys SET updated_at=? WHERE key=?`).run(token + 1000, 'upd:2');
+    expect(release('upd:2', stale)).toBe(false);
+    expect(get('upd:2')).toBeDefined();
+  });
+
+  it('已完成(done)的键不能被 release 复活', () => {
+    const token = ownerToken('tweet:rel-done');
+    complete('tweet:rel-done', token);
+    expect(release('tweet:rel-done', token)).toBe(false);
+    expect(claim('tweet:rel-done', 'tweet', 1)).toEqual({ role: 'duplicate', state: 'done' });
+  });
+
+  it('release 不存在的键 → false 且不抛异常', () => {
+    expect(() => release('upd:nope', 123)).not.toThrow();
+    expect(release('upd:nope', 123)).toBe(false);
   });
 });
 

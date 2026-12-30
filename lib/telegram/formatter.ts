@@ -1,5 +1,6 @@
 import type { TwitterTweet } from '../twitter/types';
 import { escapeHtml } from './caption';
+import { timeoutSignal } from '../utils';
 
 /**
  * Returns the highest-bitrate MP4 variant URL for a Twitter media item, or
@@ -42,7 +43,12 @@ export async function replaceShortLinks(text: string): Promise<string> {
 }
 
 async function followRedirect(url: string): Promise<string> {
-  const response = await fetch(url, { method: 'GET', redirect: 'manual' });
+  // t.co 展开在下载主链路上:无超时会挂住整条任务,与媒体下载同等对待。
+  const response = await fetch(url, {
+    method: 'GET',
+    redirect: 'manual',
+    signal: timeoutSignal('MEDIA_HEAD_TIMEOUT_MS', 20_000),
+  });
   if (response.status === 301 || response.status === 302) {
     const location = response.headers.get('location');
     if (!location) {

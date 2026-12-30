@@ -1,6 +1,7 @@
 import { Bot } from 'grammy';
 import { apiThrottler } from '@grammyjs/transformer-throttler';
 import { getTelegramApiRoot } from './limits';
+import { envInt } from '../utils';
 
 function telegramFetch(
   input: Parameters<typeof fetch>[0],
@@ -17,7 +18,27 @@ function telegramFetch(
     ? { ...rest, duplex: 'half' as const }
     : rest;
 
-  return fetch(input, requestInit as RequestInit);
+  // grammY 的超时依赖它传入的 AbortSignal,而上面为兼容 Next 的 fetch 补丁
+  // 剥离了 signal,导致客户端超时失效。这里用 Promise.race 兜底:超时后
+  // 拒绝本次调用,让队列任务以失败收场,而不是永久占住执行槽位。
+  const timeoutMs = envInt('TELEGRAM_API_TIMEOUT_MS', 10 * 60_000);
+  const request = fetch(input, requestInit as RequestInit);
+  return new Promise<Response>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Telegram API request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    request.then(
+      (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 /**

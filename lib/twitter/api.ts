@@ -1,5 +1,5 @@
 import type { TwitterResponse, TwitterMediaItem } from './types';
-import { TWEET_STATUS_URL_RE } from '../utils';
+import { TWEET_STATUS_URL_RE, timeoutSignal } from '../utils';
 
 const FIXTWEET_API_BASE = 'https://api.fxtwitter.com';
 
@@ -77,7 +77,7 @@ interface FixTweetAPIResponse {
 
 function extractTweetInfo(url: string): { tweetId: string | null; screenName: string | null } {
   // 覆盖 user/status、i/web/status、i/status 三种形态；i 形态下 screenName 为 null，
-  // 后续走 getTweetDetails(tweetId, screenName || 'status') 的兜底路径。
+  // 后续走 getTweetDetails(tweetId) 的无 screenName 路径（status/<id>）。
   const match = url.match(TWEET_STATUS_URL_RE);
   if (match) {
     return { screenName: match[1] ?? null, tweetId: match[2] };
@@ -231,14 +231,43 @@ function convertFixTweetResponse(data: FixTweetAPIResponse, tweetId: string, tra
   };
 }
 
+/** 错误信息里附带的响应体预览长度上限，避免把整页 HTML 灌进日志。 */
+const ERROR_BODY_PREVIEW_CHARS = 200;
+
+/**
+ * 把响应体解析成 JSON，失败时抛出可诊断的错误。
+ * 上游异常时可能返回 HTML（例如 `/status/status/<id>` 这类错误路径），
+ * 裸的 `response.json()` 只会抛 "Unexpected token '<'"，日志里看不出是哪个请求坏了。
+ */
+async function parseJsonOrThrow(response: Response, apiUrl: string): Promise<FixTweetAPIResponse> {
+  const body = await response.text();
+  try {
+    return JSON.parse(body) as FixTweetAPIResponse;
+  } catch {
+    const contentType = response.headers.get('content-type') || 'unknown';
+    const preview = body.slice(0, ERROR_BODY_PREVIEW_CHARS);
+    throw new Error(
+      `Failed to parse tweet data as JSON (url=${apiUrl}, status=${response.status}, ` +
+        `content-type=${contentType}): ${preview}`
+    );
+  }
+}
+
 async function getTweetDetails(tweetId: string, screenName?: string, translateTo?: string): Promise<FixTweetAPIResponse> {
-  let apiUrl = `${FIXTWEET_API_BASE}/${screenName || 'status'}/status/${tweetId}`;
+  // screenName 存在时用 <screenName>/status/<id>；i/status、i/web/status 这类分享链接
+  // 没有 screenName，直接走 status/<id>。绝不能插入 "status" 占位段，
+  // 那会请求到 /status/status/<id> 并返回 HTML 页面。
+  let apiUrl = screenName
+    ? `${FIXTWEET_API_BASE}/${screenName}/status/${tweetId}`
+    : `${FIXTWEET_API_BASE}/status/${tweetId}`;
   if (translateTo) {
     apiUrl += `/${translateTo}`;
   }
 
   const response = await fetch(apiUrl, {
     headers: { 'User-Agent': 'x-video-dl/1.0' },
+    // 无超时的请求一旦被上游挂住,会永久占住队列的执行槽位。
+    signal: timeoutSignal('TWITTER_API_TIMEOUT_MS', 30_000),
   });
 
   if (!response.ok) {
@@ -247,7 +276,7 @@ async function getTweetDetails(tweetId: string, screenName?: string, translateTo
     throw new Error(`Failed to fetch tweet data: ${response.statusText}`);
   }
 
-  return await response.json();
+  return await parseJsonOrThrow(response, apiUrl);
 }
 
 /**
