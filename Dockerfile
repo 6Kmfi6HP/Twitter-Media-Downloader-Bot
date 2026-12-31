@@ -36,22 +36,23 @@ ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME=0.0.0.0
 ENV PORT=3000
+ENV MTPROTO_SESSION_PATH=/tmp/twitter-media-dl-mtproto.sqlite
 
 # 非 root 用户运行，降低容器风险。
 RUN addgroup --system --gid 1001 nodejs \
     && adduser --system --uid 1001 nextjs
 
-# Next.js 未启用 standalone,这里复制非 standalone 模式所需运行文件。
-# 项目当前没有 public/ 目录,直接 COPY 会报 "not found",这里在 runner 里
-# 主动创建一个空目录,等将来真的放入静态资源时再恢复 COPY。
+# standalone 模式自带精简版 server.js 与运行时依赖（Next 15.5.31 已正常打入 next/dist/server/next.js、
+# @mtcute/node 与 better_sqlite3.node）。项目当前没有 public/ 目录，主动创建空目录。
 RUN mkdir -p ./public
-COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/next.config.js ./next.config.js
+COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
+COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
 USER nextjs
 
 EXPOSE 3000
 
-CMD ["npx", "next", "start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/webhook').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+CMD ["node", "server.js"]
