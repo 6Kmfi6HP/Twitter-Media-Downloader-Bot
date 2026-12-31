@@ -24,8 +24,7 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# 构建 Next.js。
-# next.config.js 已配置 encoding fallback，解决 node-fetch optional dependency warning。
+# 构建 Next.js (Turbopack)。
 RUN npm run build
 
 # ----- runner -----
@@ -42,7 +41,7 @@ ENV MTPROTO_SESSION_PATH=/tmp/twitter-media-dl-mtproto.sqlite
 RUN addgroup --system --gid 1001 nodejs \
     && adduser --system --uid 1001 nextjs
 
-# standalone 模式自带精简版 server.js 与运行时依赖（Next 15.5.31 已正常打入 next/dist/server/next.js、
+# standalone 模式自带精简版 server.js 与运行时依赖（Next 16.5.3 已正常打入 next/dist/server/next.js、
 # @mtcute/node 与 better_sqlite3.node）。项目当前没有 public/ 目录，主动创建空目录。
 RUN mkdir -p ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
