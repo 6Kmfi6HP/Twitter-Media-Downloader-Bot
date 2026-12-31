@@ -1,7 +1,10 @@
+import os from 'node:os';
+import path from 'node:path';
 import type { TelegramClient } from '@mtcute/node';
 import type { Message } from '@mtcute/core';
 import type { PhotoMediaItem, VideoMediaItem } from './messages';
 import { timeoutSignal } from '../utils';
+import { CAPTION_LIMIT, truncateForCaption } from './caption';
 
 export type MtprotoMediaItem = PhotoMediaItem | VideoMediaItem;
 
@@ -34,15 +37,27 @@ export function isMtprotoConfigured(): boolean {
   return readConfig() !== undefined;
 }
 
+const INIT_RETRY_BASE_MS = 30_000;
+const INIT_RETRY_MAX_MS = 5 * 60_000;
+
 interface ClientState {
   promise: Promise<TelegramClient> | undefined;
-  failed: boolean;
+  failureCount: number;
+  nextRetryAt: number;
 }
 
 const state: ClientState = {
   promise: undefined,
-  failed: false,
+  failureCount: 0,
+  nextRetryAt: 0,
 };
+
+function resolveSessionPath(): string {
+  return (
+    process.env.MTPROTO_SESSION_PATH?.trim() ||
+    path.join(os.tmpdir(), 'twitter-media-dl-mtproto.sqlite')
+  );
+}
 
 async function createClient(config: MtprotoConfig): Promise<TelegramClient> {
   const { TelegramClient } = await import('@mtcute/node');
@@ -50,7 +65,7 @@ async function createClient(config: MtprotoConfig): Promise<TelegramClient> {
   const client = new TelegramClient({
     apiId: config.apiId,
     apiHash: config.apiHash,
-    storage: '.mtcute-session.sqlite',
+    storage: resolveSessionPath(),
     disableUpdates: true,
     logLevel: 2,
   });
@@ -68,27 +83,38 @@ async function createClient(config: MtprotoConfig): Promise<TelegramClient> {
 /**
  * Returns the singleton mtcute client. Lazily initialises on first call and
  * caches the Promise so concurrent callers share the same connection attempt.
- * If the connection fails permanently, subsequent calls throw the cached
- * error until the process restarts.
+ * Transient initialisation failures back off with cooldown instead of locking
+ * out MTProto for the lifetime of the process.
  */
 export function getMtprotoClient(): Promise<TelegramClient> {
-  if (state.failed) {
-    return Promise.reject(
-      new Error('MTProto client previously failed to initialise; restart required')
-    );
-  }
   if (!state.promise) {
     const config = readConfig();
     if (!config) {
-      state.failed = true;
       return Promise.reject(
         new Error(
           'MTProto credentials not configured. Set TELEGRAM_API_ID / TELEGRAM_API_HASH / TELEGRAM_BOT_TOKEN.'
         )
       );
     }
-    state.promise = createClient(config).catch((err) => {
-        state.failed = true;
+    const waitMs = state.nextRetryAt - Date.now();
+    if (waitMs > 0) {
+      return Promise.reject(
+        new Error(`MTProto client init cooling down; retry in ${Math.ceil(waitMs / 1000)}s`)
+      );
+    }
+    state.promise = createClient(config)
+      .then((client) => {
+        state.failureCount = 0;
+        state.nextRetryAt = 0;
+        return client;
+      })
+      .catch((err) => {
+        state.failureCount += 1;
+        const backoff = Math.min(
+          INIT_RETRY_BASE_MS * 2 ** (state.failureCount - 1),
+          INIT_RETRY_MAX_MS
+        );
+        state.nextRetryAt = Date.now() + backoff;
         state.promise = undefined;
         throw err;
       });
@@ -124,7 +150,11 @@ async function uploadOne(
       ? await downloadToBuffer(item.media)
       : item.media;
 
-  const caption = index === 0 && captionHtmlForFirst.length > 0 ? html(captionHtmlForFirst) : undefined;
+  const safeCaptionHtml =
+    index === 0 && captionHtmlForFirst.length > 0
+      ? truncateForCaption(captionHtmlForFirst, CAPTION_LIMIT)
+      : '';
+  const caption = safeCaptionHtml.length > 0 ? html(safeCaptionHtml) : undefined;
 
   if (item.type === 'video') {
     return InputMedia.video(file as never, {

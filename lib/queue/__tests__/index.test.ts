@@ -130,6 +130,20 @@ describe('enqueueUpdateJobs', () => {
     expect(getJob(1)!.url).toBe('https://x.com/user/status/123');
     expect(getJob(2)).toBeUndefined();
   });
+
+  it('过滤非 status 链接与子串伪造链接，不入队', async () => {
+    const res = await enqueueUpdateJobs({
+      update_id: 99,
+      message: {
+        message_id: 1,
+        chat: { id: 123 },
+        text: 'https://evil.com/?q=x.com https://x.com/jack',
+      },
+    });
+    expect(res.enqueued).toBe(0);
+    expect(mockedSendMessage).toHaveBeenCalledWith(123, '请发送Twitter/X链接以下载媒体内容。');
+    expect(getJob(1)).toBeUndefined();
+  });
 });
 
 describe('upd 去重键在失败后释放(否则 update 被静默丢弃 24h)', () => {

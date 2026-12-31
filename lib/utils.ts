@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 /** 读取环境变量整数配置；缺失/空/非法/非正数时回退默认值。 */
 export function envInt(name: string, defaultValue: number): number {
   const raw = process.env[name];
@@ -13,6 +15,16 @@ export function envInt(name: string, defaultValue: number): number {
 export function timeoutSignal(envName: string, defaultMs: number): AbortSignal {
   return AbortSignal.timeout(envInt(envName, defaultMs));
 }
+/**
+ * Constant-time string comparison via SHA-256 digests so neither content nor
+ * length is leaked through timing side-channels.
+ */
+export function safeEqual(a: string, b: string): boolean {
+  const digestA = createHash('sha256').update(a).digest();
+  const digestB = createHash('sha256').update(b).digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
 
 export function extractUrls(text: string): string[] {
   const urlRegex = /(https?:\/\/[^\s]+)/g;
@@ -20,12 +32,67 @@ export function extractUrls(text: string): string[] {
 }
 
 /**
+ * Allowed Twitter/X hostnames (including www. / mobile. / m. and mirror hosts).
+ * Shared by webhook and /api/download so both entry points enforce one contract.
+ */
+export const TWITTER_HOSTS = new Set([
+  'x.com',
+  'www.x.com',
+  'mobile.x.com',
+  'm.x.com',
+  'twitter.com',
+  'www.twitter.com',
+  'mobile.twitter.com',
+  'm.twitter.com',
+  'fxtwitter.com',
+  'www.fxtwitter.com',
+  'vxtwitter.com',
+  'www.vxtwitter.com',
+  'fixupx.com',
+  'www.fixupx.com',
+  'fixvx.com',
+  'www.fixvx.com',
+]);
+
+/**
+ * Anchored tweet status pathname matching user/status, i/status, i/web/status.
+ */
+export const TWEET_STATUS_PATH_RE = /^\/(?:i\/(?:web\/)?|[\w-]+\/)status\/\d+(?:\/|$)/i;
+
+/**
  * 推文 URL 提取正则，normalizeTweetKey 与 twitter/api.ts 共用，避免两处漂移。
  * 捕获组：1 = screenName（user/status 形态时；i/web、i 形态时为 undefined），2 = tweetId。
- * 覆盖 x.com / twitter.com / mobile.* / www.* 前缀，以及 i/web/status、i/status 分享形态。
+ * 锚定开头与主机边界，防止 notx.com、evil.com/?x.com/status/1、javascript://x.com/ 等误匹配。
  */
 export const TWEET_STATUS_URL_RE =
-  /(?:twitter|x)\.com\/(?:i\/(?:web\/)?|([\w-]+)\/)status\/(\d+)/i;
+  /^(?:https?:\/\/)?(?:(?:www|mobile|m)\.)?(?:(?:fx|vx)?twitter|(?:fixup|fixv)?x)\.com\/(?:i\/(?:web\/)?|([\w-]+)\/)status\/(\d+)(?=$|[/?#])/i;
+
+/**
+ * 校验并归一化推文 URL:合法返回可入队的规范串,否则返回 null。
+ * 丢掉 userinfo 与端口,保证下游 TWEET_STATUS_URL_RE 必然能解析出 tweet id。
+ */
+export function normalizeTwitterUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!TWITTER_HOSTS.has(hostname)) return null;
+
+  if (!TWEET_STATUS_PATH_RE.test(parsed.pathname)) return null;
+
+  return `${parsed.protocol}//${hostname}${parsed.pathname}${parsed.search}`;
+}
+
 
 /** 去 query/hash、小写 host、去尾斜杠，得到不包含推文 ID 的 URL 的稳定形式。 */
 function normalizeNonStatusUrl(url: string): string {
@@ -57,7 +124,7 @@ function normalizeNonStatusUrl(url: string): string {
  * 命中 tweetId 返回 `tweet:{id}`；否则返回 `tweet:url:{归一化串}`。
  */
 export function normalizeTweetKey(url: string): string {
-  const statusMatch = url.match(TWEET_STATUS_URL_RE);
+  const statusMatch = url.trim().match(TWEET_STATUS_URL_RE);
   if (statusMatch) {
     return `tweet:${statusMatch[2]}`;
   }

@@ -12,6 +12,7 @@ vi.mock('../../twitter', () => ({
 }));
 
 vi.mock('../../telegram/messages', () => ({
+  CAPTION_LIMIT: 1024,
   sendMessage: vi.fn(),
   sendPhoto: vi.fn(),
   sendMediaGroup: vi.fn(),
@@ -50,7 +51,7 @@ beforeEach(() => {
   resetInflightForTests();
   // 只由用例显式 tick,不让后台轮询介入(否则与 makeDue 的时序不可控)。
   process.env.QUEUE_POLL_MS = '3600000';
-  mockedDownload.mockRejectedValue(new Error('NOT_FOUND'));
+  mockedDownload.mockRejectedValue(new Error('Failed to fetch tweet data: Bad Gateway'));
 });
 
 afterEach(() => {
@@ -89,14 +90,14 @@ describe('真实链路:确定失败的推文返回 failed 而不是等满窗口�
     expect(deferred.status).toBe('pending');
     expect(deferred.dedup).toBe('failed');
     expect(deferred.attempts).toBe(1); // 冷却拒绝不算一次真实执行
-    expect(deferred.last_error).toBe('NOT_FOUND');
+    expect(deferred.last_error).toBe('Failed to fetch tweet data: Bad Gateway');
     expect(deferred.next_run_at).toBeGreaterThan(startedAt + 3000);
 
     // 调用方立刻拿到真实原因(路由据此映射成 409),而不是等满 3000ms 后 202。
     await expect(waiting).resolves.toEqual({
       status: 'failed',
       dedup: 'failed',
-      error: 'NOT_FOUND',
+      error: 'Failed to fetch tweet data: Bad Gateway',
     });
     expect(Date.now() - startedAt).toBeLessThan(2800);
   }, 15000);

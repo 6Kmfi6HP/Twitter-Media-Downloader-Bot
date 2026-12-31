@@ -227,6 +227,7 @@ function convertFixTweetResponse(data: FixTweetAPIResponse, tweetId: string, tra
       view_count: tweet.views,
       lang: tweet.lang,
       translated_text: translatedText,
+      is_article: Boolean(tweet.article),
     },
   };
 }

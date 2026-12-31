@@ -34,7 +34,7 @@ async function main() {
   const client = new TelegramClient({
     apiId: Number(apiIdRaw),
     apiHash,
-    storage: '.mtcute-session.sqlite',
+    storage: process.env.MTPROTO_SESSION_PATH?.trim() || '.mtcute-session.sqlite',
     disableUpdates: true,
     logLevel: 2,
   });

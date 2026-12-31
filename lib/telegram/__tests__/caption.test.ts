@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { escapeHtml, truncateForCaption } from '../caption';
+import { escapeHtml, truncateForCaption, splitHtmlChunks } from '../caption';
 
 describe('escapeHtml', () => {
   it('escapes a string with HTML tags', () => {
@@ -75,5 +75,27 @@ describe('escapeHtml + truncateForCaption ordering', () => {
     expect(truncated.includes('&lt;')).toBe(true);
     // No bare `<` left in the truncated output
     expect(truncated.slice(0, -3).includes('<')).toBe(false);
+  });
+});
+
+describe('entity-safe truncation and chunking', () => {
+  it('never slices an HTML entity in half during truncateForCaption', () => {
+    const text = 'ab&amp;cd';
+    expect(truncateForCaption(text, 8)).toBe('ab...');
+    const exact = 'a'.repeat(1019) + '&amp;' + 'z'.repeat(10);
+    const result = truncateForCaption(exact, 1024);
+    expect(result.length).toBeLessThanOrEqual(1024);
+    expect(result.endsWith('...')).toBe(true);
+    expect(result.slice(0, -3)).toBe('a'.repeat(1019));
+  });
+
+  it('splits HTML chunks without bisecting entities or surrogate pairs', () => {
+    const text = 'a'.repeat(8) + '&amp;' + 'b'.repeat(5);
+    const chunks = splitHtmlChunks(text, 10);
+    expect(chunks).toEqual(['a'.repeat(8), '&amp;' + 'b'.repeat(5)]);
+
+    const withEmoji = 'x'.repeat(9) + '😀' + 'y';
+    const emojiChunks = splitHtmlChunks(withEmoji, 10);
+    expect(emojiChunks).toEqual(['x'.repeat(9), '😀y']);
   });
 });

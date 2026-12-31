@@ -341,3 +341,18 @@ describe('startWorker 幂等守卫', () => {
     }
   });
 });
+
+describe('永久性错误不重试', () => {
+  it.each(['PRIVATE_TWEET', 'NOT_FOUND', 'Invalid tweet URL'])(
+    '%s 在首次执行即标记 failed',
+    async (errMsg) => {
+      mockedRun.mockResolvedValue({ success: false, error: errMsg });
+      const id = enqueue(123, 'https://x.com/u/status/perm', { maxAttempts: 3 });
+      await tickOnce();
+      const job = getJob(id)!;
+      expect(job.status).toBe('failed');
+      expect(job.attempts).toBe(1);
+      expect(job.last_error).toBe(errMsg);
+    }
+  );
+});

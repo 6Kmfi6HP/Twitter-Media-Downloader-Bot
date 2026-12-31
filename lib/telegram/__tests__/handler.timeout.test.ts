@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 vi.mock('../messages', () => ({
+  CAPTION_LIMIT: 1024,
   sendMessage: vi.fn(),
   sendPhoto: vi.fn(),
   sendMediaGroup: vi.fn(),

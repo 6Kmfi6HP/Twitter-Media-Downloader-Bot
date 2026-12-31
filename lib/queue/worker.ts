@@ -129,12 +129,19 @@ async function runJob(job: JobRow): Promise<void> {
   }
 }
 
+const PERMANENT_ERRORS = new Set([
+  'PRIVATE_TWEET',
+  'NOT_FOUND',
+  'Invalid tweet URL',
+  'No media or text content found in tweet',
+]);
+
 async function failJob(job: JobRow, error: string, dedup: string | null): Promise<void> {
   const now = Date.now();
   // 这里只处理「真实执行失败」;dedup 冷却拒绝走上面的 deferJob 分支,
   // 不消耗 attempts。因此 attempts 即真实失败次数,退避 = 失败次数 × base,
   // 不再需要与 DEDUP_FAILED_COOLDOWN_MS 隐式对齐。
-  if (job.attempts < job.max_attempts) {
+  if (!PERMANENT_ERRORS.has(error) && job.attempts < job.max_attempts) {
     const nextRunAt = now + job.attempts * backoffBaseMs();
     rescheduleForRetry(job, error, nextRunAt, now);
     console.warn(

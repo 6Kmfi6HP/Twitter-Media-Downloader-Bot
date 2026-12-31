@@ -49,3 +49,34 @@ describe('t.co 短链展开超时', () => {
     expect(caption).toContain('t.co/abc123');
   }, 2000);
 });
+
+describe('formatTweetCaption_without_name behavior', () => {
+  it('returns plain unescaped text so callers do not double-escape', async () => {
+    const caption = await formatTweetCaption_without_name(
+      tweet('Tom & <Jerry>') as never
+    );
+    expect(caption).toBe('Tom & <Jerry>');
+  });
+
+  it('expands 307/308 redirects, deduplicates repeated t.co links, and cancels response body', async () => {
+    const cancel = vi.fn(async () => undefined);
+    const fetchMock = vi.fn(async () => {
+      const res = new Response(null, {
+        status: 308,
+        headers: { location: 'https://example.com/a?x=1&y=2' },
+      });
+      Object.defineProperty(res, 'body', { value: { cancel } });
+      return res;
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const caption = await formatTweetCaption_without_name(
+      tweet('one https://t.co/same two https://t.co/same') as never
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(caption).toBe(
+      'one https://example.com/a?x=1&y=2 two https://example.com/a?x=1&y=2'
+    );
+  });
+});

@@ -11,6 +11,12 @@
  *                             X-Telegram-Bot-Api-Secret-Token 头
  * 两者未配置时静默跳过(本地开发、构建期不受影响)。
  */
+function webhookTimeoutSignal(): AbortSignal {
+  const raw = process.env.WEBHOOK_API_TIMEOUT_MS;
+  const parsed = raw ? Number(raw) : Number.NaN;
+  return AbortSignal.timeout(Number.isFinite(parsed) && parsed > 0 ? parsed : 15_000);
+}
+
 interface WebhookConfig {
   apiRoot: string;
   token: string;
@@ -21,7 +27,7 @@ interface WebhookConfig {
 async function registerWebhook({ apiRoot, token, url, secret }: WebhookConfig): Promise<void> {
   const body: Record<string, unknown> = {
     url,
-    allowed_updates: ['message', 'edited_message', 'channel_post', 'edited_channel_post'],
+    allowed_updates: ['message'],
   };
   if (secret) body.secret_token = secret;
 
@@ -29,7 +35,12 @@ async function registerWebhook({ apiRoot, token, url, secret }: WebhookConfig): 
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    signal: webhookTimeoutSignal(),
   });
+  if (!res.ok) {
+    const preview = (await res.text().catch(() => '')).slice(0, 200);
+    throw new Error(`setWebhook HTTP ${res.status} ${res.statusText}: ${preview}`);
+  }
   const data = (await res.json()) as { ok: boolean; description?: string };
   if (data.ok) {
     console.log(`[webhook] registered: ${url}${secret ? ' (secret enabled)' : ''}`);
@@ -50,10 +61,24 @@ function startWatchdog(cfg: WebhookConfig): void {
   if (g[WATCHDOG_FLAG]) return;
   g[WATCHDOG_FLAG] = true;
 
+  let inFlight = false;
   const timer = setInterval(async () => {
+    if (inFlight) return;
+    inFlight = true;
     try {
-      const res = await fetch(`${cfg.apiRoot}/bot${cfg.token}/getWebhookInfo`);
+      const res = await fetch(`${cfg.apiRoot}/bot${cfg.token}/getWebhookInfo`, {
+        signal: webhookTimeoutSignal(),
+      });
+      if (!res.ok) {
+        const preview = (await res.text().catch(() => '')).slice(0, 200);
+        console.error(`[webhook] watchdog HTTP ${res.status} ${res.statusText}: ${preview}`);
+        return;
+      }
       const data = (await res.json()) as { ok: boolean; result?: { url?: string } };
+      if (!data.ok) {
+        console.error('[webhook] watchdog getWebhookInfo returned ok=false');
+        return;
+      }
       const actual = data.result?.url ?? '';
       if (actual !== cfg.url) {
         console.warn(`[webhook] watchdog: webhook ${actual ? 'changed' : 'missing'}(actual="${actual}"), re-registering`);
@@ -62,6 +87,8 @@ function startWatchdog(cfg: WebhookConfig): void {
       // 状态一致时静默,避免每 5 分钟刷日志。
     } catch (err) {
       console.error('[webhook] watchdog check failed:', err);
+    } finally {
+      inFlight = false;
     }
   }, WATCHDOG_INTERVAL_MS);
   // 不阻止进程退出。

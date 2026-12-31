@@ -1,5 +1,4 @@
 import type { TwitterTweet } from '../twitter/types';
-import { escapeHtml } from './caption';
 import { timeoutSignal } from '../utils';
 
 /**
@@ -30,16 +29,22 @@ export async function replaceShortLinks(text: string): Promise<string> {
   const matches = text.match(tcoPattern);
   if (!matches) return text;
 
-  let result = text;
-  for (const shortUrl of matches) {
-    try {
-      const expanded = await followRedirect(shortUrl);
-      result = result.replace(shortUrl, expanded);
-    } catch (err) {
-      console.error(`[telegram] failed to expand ${shortUrl}:`, err);
-    }
-  }
-  return result;
+  const uniqueUrls = Array.from(new Set(matches));
+  const expandedMap = new Map<string, string>();
+
+  await Promise.all(
+    uniqueUrls.map(async (shortUrl) => {
+      try {
+        const expanded = await followRedirect(shortUrl);
+        expandedMap.set(shortUrl, expanded);
+      } catch (err) {
+        console.error(`[telegram] failed to expand ${shortUrl}:`, err);
+      }
+    })
+  );
+
+  if (expandedMap.size === 0) return text;
+  return text.replace(tcoPattern, (shortUrl) => expandedMap.get(shortUrl) ?? shortUrl);
 }
 
 async function followRedirect(url: string): Promise<string> {
@@ -49,28 +54,31 @@ async function followRedirect(url: string): Promise<string> {
     redirect: 'manual',
     signal: timeoutSignal('MEDIA_HEAD_TIMEOUT_MS', 20_000),
   });
-  if (response.status === 301 || response.status === 302) {
-    const location = response.headers.get('location');
-    if (!location) {
-      throw new Error('No redirect location found in 3xx response');
+  try {
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new Error('No redirect location found in 3xx response');
+      }
+      return location;
     }
-    return location;
+    return response.url || url;
+  } finally {
+    await response.body?.cancel().catch(() => undefined);
   }
-  return response.url;
 }
 
 /**
- * Returns just the tweet text (with t.co short links expanded and HTML
- * escaped). Used by the direct download path which already shows the user
- * header on the request page. Uses translated text if available.
+ * Returns just the tweet text with t.co short links expanded (plain text;
+ * callers are responsible for HTML escaping exactly once for the target API).
+ * Uses translated text if available.
  */
 export async function formatTweetCaption_without_name(
   tweet: TwitterTweet
 ): Promise<string> {
   // 优先使用翻译后的文本
   const rawText = tweet.translated_text || tweet.text;
-  const text = await replaceShortLinks(rawText);
-  return escapeHtml(text);
+  return replaceShortLinks(rawText);
 }
 
 

@@ -208,7 +208,7 @@ export function fail(key: string, err: string, token: number): void {
          SET status='failed', error=?, lease_until=NULL, updated_at=?, expire_after=?
        WHERE key=? AND status='processing' AND updated_at=?`
     )
-    .run(err, now, now + 10 * 60_000, key, token);
+    .run(err, now, now + failedCooldownMs(), key, token);
 }
 
 /**

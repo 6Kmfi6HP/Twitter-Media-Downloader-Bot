@@ -1,39 +1,7 @@
 import { NextResponse } from 'next/server';
 import { enqueueAndWait, startWorker } from '@/lib/queue';
+import { normalizeTwitterUrl, safeEqual } from '@/lib/utils';
 
-/**
- * 允许的 Twitter/X 主机名(含 www. / mobile. / m. 前缀)。
- *
- * 镜像站(fxtwitter / vxtwitter / fixupx / fixvx)也在这里:worker 只从 URL 里
- * 取 tweet id(TWEET_STATUS_URL_RE),从不请求调用方给的主机;而 webhook 入口
- * (lib/queue/index.ts 的子串过滤)一直接受这些写法,两处必须保持同一口径,
- * 否则同一输入在两条路径上得到不同结果。
- */
-const TWITTER_HOSTS = new Set([
-  'x.com',
-  'www.x.com',
-  'mobile.x.com',
-  'm.x.com',
-  'twitter.com',
-  'www.twitter.com',
-  'mobile.twitter.com',
-  'm.twitter.com',
-  'fxtwitter.com',
-  'www.fxtwitter.com',
-  'vxtwitter.com',
-  'www.vxtwitter.com',
-  'fixupx.com',
-  'www.fixupx.com',
-  'fixvx.com',
-  'www.fixvx.com',
-]);
-
-/**
- * 推文状态页路径,锚定 pathname 开头,覆盖 user/status、i/status、i/web/status。
- * 刻意比 lib/utils.ts 的 TWEET_STATUS_URL_RE(无锚点的子串匹配)更严:
- * 凡这里放行的 URL,下游 extractTweetInfo 必然能取出 tweet id。
- */
-const TWEET_STATUS_PATH_RE = /^\/(?:i\/(?:web\/)?|[\w-]+\/)status\/\d+(?:\/|$)/i;
 
 /** chatId 字符串形态只认十进制整数(可带负号)。 */
 const CHAT_ID_STRING_RE = /^-?\d+$/;
@@ -60,40 +28,18 @@ function parseChatId(raw: unknown): number | null {
   return Number.isSafeInteger(n) && n !== 0 ? n : null;
 }
 
-/**
- * 校验并归一化推文 URL:合法返回可入队的规范串,否则返回 null。
- *
- * 入队用的必须是归一化后的串。下游 downloadTwitterMedia 把 TWEET_STATUS_URL_RE
- * 作用在原始字符串上,而 new URL() 会把 `x.com.`、全角点、`:8080` 等写法消化成
- * 普通的 x.com;若原样入队,这类输入会通过校验却在 worker 里抛 'Invalid tweet URL',
- * 白白烧掉 3 次重试。这里以「归一化 + 路径锚定校验」保证路由与 worker 口径一致。
- */
-function normalizeTwitterUrl(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  // 无 scheme(如 x.com/u/status/1)按 https 补齐:webhook 路径一直接受这种写法。
-  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
 
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    return null;
+let warnedMissingApiKey = false;
+
+function extractRequestApiKey(req: Request): string | null {
+  const headerKey = req.headers.get('x-api-key')?.trim();
+  if (headerKey) return headerKey;
+  const auth = req.headers.get('authorization');
+  if (auth) {
+    const match = auth.match(/^Bearer\s+(.+)$/i);
+    if (match?.[1]) return match[1].trim();
   }
-  // 只接受 http/https:ftp://、javascript: 之类在协议这一步就拒掉。
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-
-  // 去掉 FQDN 结尾的点;全角/IDN 点已由 new URL() 归一化。
-  const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
-  if (!TWITTER_HOSTS.has(hostname)) return null;
-
-  // 非推文状态页(x.com/jack、x.com/search?q=... 等)在门口拒掉,不让它进队列重试。
-  if (!TWEET_STATUS_PATH_RE.test(parsed.pathname)) return null;
-
-  // 只保留 protocol + hostname + pathname + search:丢掉 userinfo 与端口,
-  // 保证下游正则能对上(端口会让 `x.com/` 变成 `x.com:8080/`)。
-  return `${parsed.protocol}//${hostname}${parsed.pathname}${parsed.search}`;
+  return null;
 }
 
 export async function POST(req: Request) {
@@ -102,6 +48,20 @@ export async function POST(req: Request) {
     // 放在参数校验之前是安全的:它只能消费此前早已合法入队的任务,
     // 且本身无副作用、不构成权限绕过。
     startWorker();
+    const configuredApiKey = process.env.DOWNLOAD_API_KEY?.trim();
+    if (configuredApiKey) {
+      const provided = extractRequestApiKey(req);
+      if (provided === null || !safeEqual(provided, configuredApiKey)) {
+        console.warn('[download] rejected: missing or invalid API key');
+        return NextResponse.json(
+          { ok: false, error: 'Unauthorized' },
+          { status: 401 }
+        );
+      }
+    } else if (process.env.NODE_ENV === 'production' && !warnedMissingApiKey) {
+      warnedMissingApiKey = true;
+      console.warn('[download] DOWNLOAD_API_KEY is not set; endpoint is unauthenticated');
+    }
     console.log('Starting download process...');
 
     // 主动接口:坏 body 是调用方的错,返回 400(webhook 那边才返回 200 防重投)。
@@ -118,10 +78,8 @@ export async function POST(req: Request) {
 
     const { chatId: rawChatId, url: rawUrl } =
       (payload ?? {}) as { chatId?: unknown; url?: unknown };
-    console.log('Received parameters:', { chatId: rawChatId, url: rawUrl });
-
     if (rawChatId === undefined || rawChatId === null || rawUrl === undefined || rawUrl === null || rawUrl === '') {
-      console.log('Missing required parameters:', { chatId: rawChatId, url: rawUrl });
+      console.log('Missing required parameters');
       return NextResponse.json(
         { ok: false, error: 'Missing required parameters' },
         { status: 400 }
@@ -130,7 +88,7 @@ export async function POST(req: Request) {
 
     const chatId = parseChatId(rawChatId);
     if (chatId === null) {
-      console.log('Invalid chatId rejected:', { chatId: rawChatId });
+      console.log('Invalid chatId rejected');
       return NextResponse.json(
         { ok: false, error: 'Invalid chatId' },
         { status: 400 }
@@ -139,14 +97,14 @@ export async function POST(req: Request) {
 
     const url = normalizeTwitterUrl(rawUrl);
     if (url === null) {
-      console.log('Invalid URL received:', rawUrl);
+      console.log('Invalid URL rejected');
       return NextResponse.json(
         { ok: false, error: 'Invalid Twitter URL' },
         { status: 400 }
       );
     }
 
-    console.log('Enqueuing download job for:', { chatId, url });
+    console.log('Enqueuing download job');
     // 队列模式:先进队列由 worker 消费,同步等待终态以保持对外契约不变。
     // 超时(默认 8 分钟)返回 202,任务继续在后台执行。
     const outcome = await enqueueAndWait(chatId, url);

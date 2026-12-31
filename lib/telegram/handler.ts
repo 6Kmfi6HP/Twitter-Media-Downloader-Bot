@@ -2,12 +2,14 @@ import { withTweetDedup } from '../dedup/guard';
 import { downloadTwitterMedia } from '../twitter';
 import type { TwitterResponse } from '../twitter/types';
 import {
+  CAPTION_LIMIT,
   sendMessage,
   sendPhoto,
   sendMediaGroup,
   sendLongCaption,
   type MediaItem,
 } from './messages';
+import { escapeHtml } from './caption';
 import {
   formatTweetCaption_without_name,
   pickBestMediaUrl,
@@ -83,33 +85,54 @@ async function getContentLength(url: string): Promise<number | undefined> {
   }
 }
 
+const MEDIA_GROUP_LIMIT = 10;
+
+function chunkMedia<T>(items: T[], size = MEDIA_GROUP_LIMIT): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function resolveVideoFilename(tweetId: string): string {
+  const prefix = process.env.VIDEO_FILENAME_PREFIX?.trim();
+  return prefix ? `${prefix}_${tweetId}.mp4` : `${tweetId}.mp4`;
+}
+
 /**
  * Routes a tweet to either `sendPhoto` (single photo) or `sendMediaGroup`
  * (video or mixed). For articles with long captions, sends a short caption
  * with media group first, then the full text as a separate message.
+ *
+ * `plainCaption` is unescaped text; `sendPhoto`/`sendMediaGroup` escape once
+ * internally while `sendMessage`/`sendLongCaption`/`sendMediaGroupViaMtproto`
+ * receive `escapedCaption`.
  */
 async function dispatchTweet(
   chatId: number | string,
   tweetData: TwitterResponse,
-  caption: string,
+  plainCaption: string,
   tweetUrl?: string
 ): Promise<void> {
-  const isLongCaption = caption.length > 1024;
+  const escapedCaption = escapeHtml(plainCaption);
+  const isLongCaption = escapedCaption.length > CAPTION_LIMIT;
   // Article with multiple images: use short caption for media group
-  const isArticle = tweetData.tweet.text?.includes('📝') ||
-                    (tweetData.media_items.length > 2 && isLongCaption);
+  const isArticle =
+    Boolean(tweetData.tweet.is_article) ||
+    (tweetData.media_items.length > 2 && isLongCaption);
 
   // Single photo: prefer `sendPhoto` for nicer UX.
   if (tweetData.media_items.length === 1 && tweetData.media_items[0].type === 'photo') {
     const photo = tweetData.media_items[0];
     const photoUrl = photo.media_url_https;
     if (!photoUrl) {
-      await sendMessage(chatId, caption);
+      await sendLongCaption(chatId, escapedCaption);
       return;
     }
-    await sendPhoto(chatId, photoUrl, caption);
+    await sendPhoto(chatId, photoUrl, plainCaption);
     if (isLongCaption) {
-      await sendLongCaption(chatId, caption);
+      await sendLongCaption(chatId, escapedCaption);
     }
     return;
   }
@@ -130,7 +153,7 @@ async function dispatchTweet(
     size: number | undefined;
   }
   const sized: SizedItem[] = [];
-  const videoFilename = `TG@haren2024_${tweetData.tweet.id}.mp4`;
+  const videoFilename = resolveVideoFilename(tweetData.tweet.id);
 
   for (const item of tweetData.media_items) {
     const url = pickBestMediaUrl(item);
@@ -149,10 +172,14 @@ async function dispatchTweet(
       entry.size !== undefined &&
       entry.size > maxBytes
   );
+  // Cache non-oversized video buffers downloaded during the MTProto attempt so
+  // a Bot API fallback does not re-download them; oversized buffers are dropped
+  // before falling back.
+  const reusableVideoBuffers = new Map<string, Buffer>();
 
   // MTProto path: only when the configuration is present *and* at least one
   // video exceeds the Bot API limit. Group always goes through MTProto as a
-  // whole so Telegram renders one album for the tweet.
+  // whole so Telegram renders one album for the tweet (chunked at 10 items).
   if (hasOversizedVideo && isMtprotoConfigured()) {
     const mediaForMtproto: MediaItem[] = [];
     for (const entry of sized) {
@@ -162,9 +189,13 @@ async function dispatchTweet(
             signal: timeoutSignal('MEDIA_DOWNLOAD_TIMEOUT_MS', 10 * 60_000),
           });
           if (!res.ok) continue;
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.byteLength <= maxBytes) {
+            reusableVideoBuffers.set(entry.url!, buf);
+          }
           mediaForMtproto.push({
             type: 'video',
-            media: Buffer.from(await res.arrayBuffer()),
+            media: buf,
             filename: videoFilename,
           });
         } else {
@@ -179,13 +210,25 @@ async function dispatchTweet(
     }
 
     if (mediaForMtproto.length > 0) {
+      let sentAnyChunk = false;
       try {
-        await sendMediaGroupViaMtproto(chatId, mediaForMtproto, caption);
+        const chunks = chunkMedia(mediaForMtproto);
+        for (let i = 0; i < chunks.length; i++) {
+          await sendMediaGroupViaMtproto(
+            chatId,
+            chunks[i],
+            i === 0 ? escapedCaption : ''
+          );
+          sentAnyChunk = true;
+        }
         if (isLongCaption) {
-          await sendLongCaption(chatId, caption);
+          await sendLongCaption(chatId, escapedCaption);
         }
         return;
       } catch (err) {
+        if (sentAnyChunk) {
+          throw err;
+        }
         console.error(
           '[telegram] mtproto sendMediaGroup failed, falling back to Bot API',
           err
@@ -196,7 +239,7 @@ async function dispatchTweet(
   }
 
   // Bot API path (existing behaviour): skip videos that exceed the limit,
-  // send the rest via grammY.
+  // send the rest via grammY (chunked at 10 items).
   const media: MediaItem[] = [];
   for (const entry of sized) {
     if (entry.item.type === 'video') {
@@ -208,11 +251,32 @@ async function dispatchTweet(
         continue;
       }
 
+      const cached = reusableVideoBuffers.get(entry.url!);
+      if (cached) {
+        reusableVideoBuffers.delete(entry.url!);
+        media.push({ type: 'video', media: cached, filename: videoFilename });
+        continue;
+      }
+
       const res = await fetch(entry.url!, {
         signal: timeoutSignal('MEDIA_DOWNLOAD_TIMEOUT_MS', 10 * 60_000),
       });
       if (!res.ok) {
         throw new Error(`Failed to download video: ${res.statusText}`);
+      }
+      const contentLengthHeader = res.headers.get('content-length');
+      const contentLength = contentLengthHeader ? Number(contentLengthHeader) : undefined;
+      if (
+        contentLength !== undefined &&
+        Number.isFinite(contentLength) &&
+        contentLength > maxBytes
+      ) {
+        await res.body?.cancel().catch(() => undefined);
+        await sendMessage(
+          chatId,
+          `⚠️ 视频过大（${formatBytes(contentLength)}），暂不支持直接发送。${tweetUrl ? `请打开原推查看：${tweetUrl}` : '请稍后重试。'}`
+        );
+        continue;
       }
       const buf = Buffer.from(await res.arrayBuffer());
       media.push({ type: 'video', media: buf, filename: videoFilename });
@@ -220,24 +284,27 @@ async function dispatchTweet(
       media.push({ type: 'photo', media: entry.url! });
     }
   }
+  reusableVideoBuffers.clear();
 
   if (media.length === 0) {
-    await sendMessage(chatId, caption);
+    await sendLongCaption(chatId, escapedCaption);
     return;
   }
 
+  const chunks = chunkMedia(media);
   // For articles with long captions, send short caption with media, then full text
   if (isArticle && isLongCaption) {
-    const authorLine = caption.split('\n')[0] || '';
-    const shortCaption = authorLine.length > 1021
-      ? authorLine.substring(0, 1021) + '...'
-      : authorLine;
-    await sendMediaGroup(chatId, media, shortCaption);
-    await sendLongCaption(chatId, caption);
+    const authorLine = plainCaption.split('\n')[0] || '';
+    for (let i = 0; i < chunks.length; i++) {
+      await sendMediaGroup(chatId, chunks[i], i === 0 ? authorLine : undefined);
+    }
+    await sendLongCaption(chatId, escapedCaption);
   } else {
-    await sendMediaGroup(chatId, media, caption);
+    for (let i = 0; i < chunks.length; i++) {
+      await sendMediaGroup(chatId, chunks[i], i === 0 ? plainCaption : undefined);
+    }
     if (isLongCaption) {
-      await sendLongCaption(chatId, caption);
+      await sendLongCaption(chatId, escapedCaption);
     }
   }
 }
@@ -263,7 +330,7 @@ export async function processDirectDownload(
         if (!caption || caption.trim().length === 0) {
           return { success: false, error: 'No media or text content found in tweet' };
         }
-        await sendMessage(chatId, caption);
+        await sendLongCaption(chatId, escapeHtml(caption));
         return { success: true };
       }
 

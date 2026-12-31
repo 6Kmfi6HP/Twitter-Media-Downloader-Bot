@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 vi.mock('../messages', () => ({
+  CAPTION_LIMIT: 1024,
   sendMessage: vi.fn(),
   sendPhoto: vi.fn(),
   sendMediaGroup: vi.fn(),
@@ -198,5 +199,51 @@ describe('dispatchTweet routing (Bot API vs MTProto)', () => {
     const [, items] = mockedSendMediaGroup.mock.calls[0];
     expect(items).toHaveLength(1);
     expect(items[0].type).toBe('photo');
+  });
+
+  it('chunks media groups larger than 10 items and attaches caption only to first chunk', async () => {
+    const photos = Array.from({ length: 12 }, (_, i) =>
+      photoItem(`https://example.com/p${i}.jpg`)
+    );
+    mockedDownload.mockResolvedValue(makeTweet(photos));
+    vi.stubGlobal('fetch', stubFetchWithSizes({}));
+    mockedIsConfigured.mockReturnValue(false);
+
+    await processDirectDownload(123, 'https://x.com/user/status/123');
+
+    expect(mockedSendMediaGroup).toHaveBeenCalledTimes(2);
+    expect(mockedSendMediaGroup.mock.calls[0][1]).toHaveLength(10);
+    expect(mockedSendMediaGroup.mock.calls[0][2]).toBe('caption');
+    expect(mockedSendMediaGroup.mock.calls[1][1]).toHaveLength(2);
+    expect(mockedSendMediaGroup.mock.calls[1][2]).toBeUndefined();
+  });
+
+  it('reuses non-oversized video buffer on MTProto fallback instead of downloading twice', async () => {
+    const bigUrl = 'https://example.com/big.mp4';
+    const smallUrl = 'https://example.com/small.mp4';
+    mockedDownload.mockResolvedValue(makeTweet([videoItem(bigUrl), videoItem(smallUrl)]));
+    const getCounts: Record<string, number> = {};
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === 'HEAD') {
+          const size = url === bigUrl ? OVER_LIMIT : UNDER_LIMIT;
+          return new Response(null, {
+            status: 200,
+            headers: { 'content-length': String(size) },
+          });
+        }
+        getCounts[url] = (getCounts[url] ?? 0) + 1;
+        return new Response(new Uint8Array([1, 2, 3]));
+      })
+    );
+    mockedIsConfigured.mockReturnValue(true);
+    mockedSendViaMtproto.mockRejectedValue(new Error('mtproto exploded'));
+
+    await processDirectDownload(123, 'https://x.com/user/status/123');
+
+    expect(getCounts[smallUrl]).toBe(1);
+    expect(mockedSendMediaGroup).toHaveBeenCalledTimes(1);
+    expect(mockedSendMediaGroup.mock.calls[0][1]).toHaveLength(1);
   });
 });

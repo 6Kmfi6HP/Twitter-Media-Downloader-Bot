@@ -1,10 +1,17 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   InputFile,
   InputMediaBuilder,
 } from 'grammy';
 import type { Message } from '@grammyjs/types';
 import { bot } from './bot';
-import { escapeHtml, truncateForCaption } from './caption';
+import {
+  CAPTION_LIMIT,
+  MESSAGE_LIMIT,
+  escapeHtml,
+  splitHtmlChunks,
+  truncateForCaption,
+} from './caption';
 import { getTelegramApiRoot } from './limits';
 import { timeoutSignal } from '../utils';
 
@@ -96,8 +103,23 @@ function isGrammyNetworkError(error: unknown): boolean {
   );
 }
 
+const FALLBACK_MIN_INTERVAL_MS = 1000;
+const fallbackNextSlotByChat = new Map<string, number>();
+
+async function waitFallbackSlot(chatId: number | string): Promise<void> {
+  const key = String(chatId);
+  const now = Date.now();
+  const nextSlot = fallbackNextSlotByChat.get(key) ?? now;
+  const waitMs = Math.max(0, nextSlot - now);
+  fallbackNextSlotByChat.set(key, Math.max(now, nextSlot) + FALLBACK_MIN_INTERVAL_MS);
+  if (waitMs > 0) {
+    await delay(waitMs);
+  }
+}
+
 async function withNativeTelegramFallback<T>(
   method: 'sendPhoto' | 'sendMediaGroup',
+  chatId: number | string,
   primary: () => Promise<T>,
   fallback: () => Promise<T>
 ): Promise<T> {
@@ -111,14 +133,12 @@ async function withNativeTelegramFallback<T>(
       name: networkError.name,
       message: networkError.message,
     });
+    await waitFallbackSlot(chatId);
     return fallback();
   }
 }
 
-/** Maximum characters in a media caption (Telegram Bot API limit). */
-export const CAPTION_LIMIT = 1024;
-/** Maximum characters in a text message (Telegram Bot API limit). */
-export const MESSAGE_LIMIT = 4096;
+export { CAPTION_LIMIT, MESSAGE_LIMIT };
 
 /** Photo items point at a public URL. */
 export interface PhotoMediaItem {
@@ -183,6 +203,7 @@ export async function sendPhoto(
 
   return withNativeTelegramFallback(
     'sendPhoto',
+    chatId,
     () => getBot().api.sendPhoto(chatId, photo, {
       caption: safeCaption,
       parse_mode: parseMode,
@@ -229,6 +250,7 @@ export async function sendMediaGroup(
 
   return withNativeTelegramFallback<Message[]>(
     'sendMediaGroup',
+    chatId,
     () => getBot().api.sendMediaGroup(chatId, inputMedia),
     () => nativeSendMediaGroup(chatId, media, safeCaption, parseMode)
   );
@@ -282,8 +304,8 @@ export async function sendLongCaption(
   options: SendMessageOptions = {}
 ): Promise<Message[]> {
   const messages: Message[] = [];
-  for (let i = 0; i < text.length; i += MESSAGE_LIMIT) {
-    const chunk = text.slice(i, i + MESSAGE_LIMIT);
+  const chunks = splitHtmlChunks(text, MESSAGE_LIMIT);
+  for (const chunk of chunks) {
     const sent = await sendMessage(chatId, chunk, options);
     messages.push(sent);
   }

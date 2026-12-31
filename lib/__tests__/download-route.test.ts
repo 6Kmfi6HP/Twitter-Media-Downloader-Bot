@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 
 vi.mock('@/lib/queue', () => ({
   enqueueAndWait: vi.fn(),
@@ -259,5 +259,60 @@ describe('app/api/download URL 契约(路由与 worker 必须同口径)', () => 
       const enqueuedUrl = mockedEnqueue.mock.calls[0][1] as string;
       expect(enqueuedUrl, `downstream must parse ${input}`).toMatch(TWEET_STATUS_URL_RE);
     }
+  });
+});
+
+describe('app/api/download API key 鉴权', () => {
+  const params = { chatId: 123, url: 'https://x.com/u/status/1' };
+  const savedKey = process.env.DOWNLOAD_API_KEY;
+
+  afterEach(() => {
+    if (savedKey === undefined) delete process.env.DOWNLOAD_API_KEY;
+    else process.env.DOWNLOAD_API_KEY = savedKey;
+  });
+
+  it('配置 DOWNLOAD_API_KEY 后拒绝缺失或错误密钥，放行 x-api-key 与 Bearer', async () => {
+    process.env.DOWNLOAD_API_KEY = 'top-secret-key';
+    mockedEnqueue.mockResolvedValue({ status: 'done', dedup: null });
+
+    expect((await POST(req(params))).status).toBe(401);
+    expect(
+      (
+        await POST(
+          new Request('http://localhost/api/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-api-key': 'wrong' },
+            body: JSON.stringify(params),
+          })
+        )
+      ).status
+    ).toBe(401);
+    expect(mockedEnqueue).not.toHaveBeenCalled();
+
+    expect(
+      (
+        await POST(
+          new Request('http://localhost/api/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-api-key': 'top-secret-key' },
+            body: JSON.stringify(params),
+          })
+        )
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await POST(
+          new Request('http://localhost/api/download', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer top-secret-key',
+            },
+            body: JSON.stringify(params),
+          })
+        )
+      ).status
+    ).toBe(200);
   });
 });

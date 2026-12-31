@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { envInt, extractUrls, normalizeTweetKey } from '../utils';
+import { envInt, extractUrls, normalizeTweetKey, normalizeTwitterUrl } from '../utils';
 import { claim, release, failedCooldownMs, get as dedupGet } from '../dedup/store';
 import { sendMessage } from '../telegram/messages';
 import type { TelegramUpdate } from '../telegram/types';
@@ -42,9 +42,9 @@ export async function enqueueUpdateJobs(update: TelegramUpdate): Promise<Enqueue
 
   try {
     const chatId = message.chat.id;
-    const twitterUrls = extractUrls(message.text).filter(
-      (url) => url.includes('twitter.com') || url.includes('x.com')
-    );
+    const twitterUrls = extractUrls(message.text)
+      .map((url) => normalizeTwitterUrl(url))
+      .filter((url): url is string => url !== null);
 
     if (twitterUrls.length === 0) {
       await sendMessage(chatId, '请发送Twitter/X链接以下载媒体内容。');

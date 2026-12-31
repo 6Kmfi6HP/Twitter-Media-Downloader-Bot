@@ -47,6 +47,7 @@ export interface TwitterTweet {
   view_count?: number;
   lang?: string;
   translated_text?: string;
+  is_article?: boolean;
 }
 
 export interface TwitterResponse {

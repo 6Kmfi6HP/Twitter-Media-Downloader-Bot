@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { enqueueUpdateJobs, startWorker } from '@/lib/queue';
+import { safeEqual } from '@/lib/utils';
 import type { TelegramUpdate } from '@/lib/telegram/types';
 
 // GET 默认在构建期被静态求值,运行时不执行 handler,startWorker 会失效,
@@ -16,7 +17,8 @@ export async function POST(request: Request): Promise<Response> {
   // 防止回调地址泄露后被伪造 update 注入。webhook 通过 instrumentation
   // hook 注册时会自动带上同一 secret。
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-  if (secret && request.headers.get('x-telegram-bot-api-secret-token') !== secret) {
+  const providedSecret = request.headers.get('x-telegram-bot-api-secret-token');
+  if (secret && (providedSecret === null || !safeEqual(providedSecret, secret))) {
     console.warn('[webhook] rejected: missing or invalid secret token');
     return NextResponse.json({ ok: false }, { status: 401 });
   }
